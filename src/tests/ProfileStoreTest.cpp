@@ -576,6 +576,20 @@ TestBackup() -> bool
 }
 
 static auto
+TestNativePath() -> bool
+{
+	// RageFileManager::ResolvePath gives "/K:/..." on Windows
+	CHECK(NativePath("/K:/Etterna/Save/x.db") == "K:/Etterna/Save/x.db", "drive");
+	CHECK(NativePath("/c:/a") == "c:/a", "lowercase drive");
+	CHECK(NativePath("/home/user/x.db") == "/home/user/x.db", "unix");
+	CHECK(NativePath("K:/x") == "K:/x", "already native");
+	CHECK(NativePath("/") == "/", "root");
+	CHECK(NativePath("") == "", "empty");
+	CHECK(NativePath("/1:/x") == "/1:/x", "not a drive");
+	return true;
+}
+
+static auto
 TestPerformance() -> bool
 {
 	const auto p = Path("perf.db");
@@ -633,6 +647,7 @@ main(int argc, char** argv) -> int
 	Run("crash during write keeps previous save", TestCrashDuringWrite);
 #endif
 	Run("backup copy", TestBackup);
+	Run("native path conversion", TestNativePath);
 	Run("performance", TestPerformance);
 
 	std::cout << (g_failures == 0 ? "ALL PASSED" : "FAILURES: ")

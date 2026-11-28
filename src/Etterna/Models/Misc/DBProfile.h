@@ -64,7 +64,14 @@ class DBProfile
 	{
 		return m_reason;
 	}
-	void Block(const std::string& reason);
+	void Block(const std::string& reason) const;
+
+	/** Whether the profile may be written to `dir` right now. Also refuses
+	 * (and blocks saving for the session) if an Etterna.db exists there that
+	 * this session neither loaded nor created, so a profile that failed to
+	 * be recognized can never be saved over the real data. Call before
+	 * writing anything for the profile. */
+	auto CanSave(const std::string& dir) const -> bool;
 
 	/** Load the profile database into `profile` (and SCOREMAN).
 	 * Returns Success, or FailedTampered. On failure, ShouldTryXml() says
@@ -108,9 +115,13 @@ class DBProfile
 								const std::vector<const HighScore*>& order)
 	  -> std::string;
 
-	State m_state{ State::Database };
-	std::string m_reason;
+	// mutable: saving is const throughout the profile code, but a refused
+	// save must still be able to block further saves
+	mutable State m_state{ State::Database };
+	mutable std::string m_reason;
 	bool m_tryXml{ false };
+	/** The database on disk is the one this session loaded or wrote. */
+	mutable bool m_owned{ false };
 };
 
 #endif

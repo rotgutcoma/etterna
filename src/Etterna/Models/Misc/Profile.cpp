@@ -428,9 +428,10 @@ Profile::CalculateStatsFromScores()
 bool
 Profile::SaveAllToDir(const std::string& sDir) const
 {
-	if (DBProf.GetState() == DBProfile::State::Blocked) {
-		// The profile on disk could not be read safely; writing anything
-		// (even Editable.ini) could destroy data.
+	if (!DBProf.CanSave(sDir)) {
+		// The profile on disk could not be read safely (or wasn't
+		// recognized); writing anything, even Editable.ini, could destroy
+		// data.
 		Locator::getLogger()->error("Not saving profile {}: {}",
 									sDir,
 									DBProf.GetStateReason());

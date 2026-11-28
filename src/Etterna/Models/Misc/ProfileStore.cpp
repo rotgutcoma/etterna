@@ -1177,8 +1177,9 @@ StatusToString(Status s) -> const char*
 }
 
 auto
-Read(const std::string& path, Snapshot& out) -> Result
+Read(const std::string& rawPath, Snapshot& out) -> Result
 {
+	const auto path = NativePath(rawPath);
 	out = Snapshot();
 	if (!FileExists(path))
 		return { Status::Missing, "file does not exist" };
@@ -1206,8 +1207,9 @@ Read(const std::string& path, Snapshot& out) -> Result
 }
 
 auto
-Write(const std::string& path, const Snapshot& snap) -> Result
+Write(const std::string& rawPath, const Snapshot& snap) -> Result
 {
+	const auto path = NativePath(rawPath);
 	try {
 		const auto existed = FileExists(path);
 		SQLite::Database db(path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
@@ -1239,8 +1241,9 @@ Write(const std::string& path, const Snapshot& snap) -> Result
 }
 
 auto
-Check(const std::string& path) -> Result
+Check(const std::string& rawPath) -> Result
 {
+	const auto path = NativePath(rawPath);
 	if (!FileExists(path))
 		return { Status::Missing, "file does not exist" };
 	try {
@@ -1262,8 +1265,9 @@ Check(const std::string& path) -> Result
 }
 
 auto
-CountScores(const std::string& path) -> int64_t
+CountScores(const std::string& rawPath) -> int64_t
 {
+	const auto path = NativePath(rawPath);
 	if (!FileExists(path))
 		return -1;
 	try {
@@ -1280,8 +1284,10 @@ CountScores(const std::string& path) -> int64_t
 }
 
 auto
-BackupTo(const std::string& from, const std::string& to) -> Result
+BackupTo(const std::string& rawFrom, const std::string& rawTo) -> Result
 {
+	const auto from = NativePath(rawFrom);
+	const auto to = NativePath(rawTo);
 	const auto tmp = to + ".tmp";
 	try {
 		RemoveDatabaseFiles(tmp);
@@ -1398,31 +1404,50 @@ Diff(const Snapshot& a, const Snapshot& b) -> std::string
 }
 
 auto
-FileExists(const std::string& path) -> bool
+NativePath(const std::string& path) -> std::string
 {
+	// RageFileManager::ResolvePath always returns a path starting with '/',
+	// which on Windows gives "/C:/...". SQLite happens to accept that, but
+	// the filesystem library (and Windows) does not.
+	if (path.size() >= 3 && path[0] == '/' &&
+		((path[1] >= 'A' && path[1] <= 'Z') ||
+		 (path[1] >= 'a' && path[1] <= 'z')) &&
+		path[2] == ':')
+		return path.substr(1);
+	return path;
+}
+
+auto
+FileExists(const std::string& rawPath) -> bool
+{
+	const auto path = NativePath(rawPath);
 	std::error_code ec;
 	return fs::is_regular_file(fs::u8path(path), ec);
 }
 
 auto
-RemoveFile(const std::string& path) -> bool
+RemoveFile(const std::string& rawPath) -> bool
 {
+	const auto path = NativePath(rawPath);
 	std::error_code ec;
 	fs::remove(fs::u8path(path), ec);
 	return !ec;
 }
 
 auto
-RenameFile(const std::string& from, const std::string& to) -> bool
+RenameFile(const std::string& rawFrom, const std::string& rawTo) -> bool
 {
+	const auto from = NativePath(rawFrom);
+	const auto to = NativePath(rawTo);
 	std::error_code ec;
 	fs::rename(fs::u8path(from), fs::u8path(to), ec);
 	return !ec;
 }
 
 void
-RemoveDatabaseFiles(const std::string& path)
+RemoveDatabaseFiles(const std::string& rawPath)
 {
+	const auto path = NativePath(rawPath);
 	RemoveFile(path);
 	RemoveFile(path + "-journal");
 	RemoveFile(path + "-wal");

@@ -88,7 +88,8 @@ std::set<std::string> g_backedUpThisSession;
 auto
 DBProfile::DatabasePath(const std::string& profileDir) -> std::string
 {
-	return FILEMAN->ResolvePath(profileDir + PROFILEMAN->GetStatsPrefix()) +
+	return ProfileStore::NativePath(
+			 FILEMAN->ResolvePath(profileDir + PROFILEMAN->GetStatsPrefix())) +
 		   DB_FILENAME;
 }
 
@@ -104,16 +105,33 @@ DBProfile::Reset()
 	m_state = State::Database;
 	m_reason.clear();
 	m_tryXml = false;
+	m_owned = false;
 }
 
 void
-DBProfile::Block(const std::string& reason)
+DBProfile::Block(const std::string& reason) const
 {
 	m_state = State::Blocked;
 	m_reason = reason;
 	Log()->error("Profile saving is DISABLED for this session to protect "
 				 "your data: {}",
 				 reason);
+}
+
+auto
+DBProfile::CanSave(const std::string& dir) const -> bool
+{
+	if (m_state == State::Blocked)
+		return false;
+	if (m_state == State::Database && !m_owned) {
+		const auto db = DatabasePath(dir);
+		if (ProfileStore::FileExists(db)) {
+			Block(db + " exists but was not loaded this session; refusing to "
+					   "overwrite it");
+			return false;
+		}
+	}
+	return true;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -411,10 +429,12 @@ DBProfile::LoadFromDir(const std::string& dir, Profile* profile)
 						db,
 						snap.scores.size(),
 						MillisSince(t0));
+			m_owned = true;
 			MakeSessionBackup(db);
 
 			// Warn if an older game version has written Etterna.xml since
-			const auto xml = FILEMAN->ResolvePath(XmlVirtualPath(dir));
+			const auto xml =
+			  ProfileStore::NativePath(FILEMAN->ResolvePath(XmlVirtualPath(dir)));
 			std::error_code e1;
 			std::error_code e2;
 			namespace fs = ghc::filesystem;
@@ -494,6 +514,7 @@ DBProfile::RecoverFromCorruption(const std::string& dir,
 					 bak,
 					 restored.scores.size(),
 					 quarantine);
+		m_owned = true;
 		// Give the next launch a fresh backup set based on this good copy
 		MakeSessionBackup(db);
 		return ProfileLoadResult_Success;
@@ -744,6 +765,7 @@ DBProfile::MigrateFromXml(const std::string& dir, Profile* profile) -> bool
 
 	m_state = State::Database;
 	m_reason.clear();
+	m_owned = true;
 	MakeSessionBackup(db);
 	Log()->info("Converted profile to {} in {}ms: {} scores, {} favorites, "
 				"{} goals, {} playlists. Etterna.xml was left untouched as a "
@@ -765,7 +787,7 @@ auto
 DBProfile::SaveToDir(const std::string& dir, const Profile* profile) const
   -> bool
 {
-	if (m_state == State::Blocked) {
+	if (!CanSave(dir)) {
 		Log()->error("Not saving profile {}: {}", dir, m_reason);
 		return false;
 	}
@@ -804,6 +826,7 @@ DBProfile::SaveToDir(const std::string& dir, const Profile* profile) const
 					 r.message);
 		return false;
 	}
+	m_owned = true;
 	Log()->info("Saved profile database {} ({} scores) in {}ms",
 				db,
 				snap.scores.size(),

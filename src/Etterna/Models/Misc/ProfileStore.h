@@ -225,6 +225,12 @@ Diff(const ScoreRecord& a, const ScoreRecord& b) -> std::string;
 auto
 Diff(const GeneralRecord& a, const GeneralRecord& b) -> std::string;
 
+/** Turn a path from RageFileManager::ResolvePath into one the OS accepts
+ * (strips the leading '/' of "/C:/..." on Windows; otherwise unchanged).
+ * Every function in this namespace applies it to the paths it is given. */
+auto
+NativePath(const std::string& path) -> std::string;
+
 /* Small filesystem helpers working on real paths (UTF-8). */
 auto
 FileExists(const std::string& path) -> bool;
