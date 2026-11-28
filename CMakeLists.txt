@@ -195,6 +195,16 @@ if(DEFINED ENV{CI})
     target_compile_definitions(Etterna PRIVATE ALLOW_CRASH_UPLOAD)
 endif()
 
+# Standalone tests for the SQLite profile storage (no game dependencies)
+option(WITH_PROFILESTORE_TESTS "Build the ProfileStoreTest executable" OFF)
+if(WITH_PROFILESTORE_TESTS)
+    add_executable(ProfileStoreTest
+        src/tests/ProfileStoreTest.cpp
+        src/Etterna/Models/Misc/ProfileStore.cpp)
+    target_include_directories(ProfileStoreTest PRIVATE src)
+    target_link_libraries(ProfileStoreTest PRIVATE SQLiteCpp sqlite3 ghc_filesystem Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
 # Static Analysis
 include(CMake/Helpers/StaticAnalysis.cmake)
 
