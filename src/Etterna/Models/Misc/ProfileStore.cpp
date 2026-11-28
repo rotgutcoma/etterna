@@ -187,8 +187,8 @@ auto
 GetInt(const SQLite::Column& c) -> int
 {
 	const auto v = GetInt64(c);
-	if (v < std::numeric_limits<int>::min() ||
-		v > std::numeric_limits<int>::max())
+	if (v < (std::numeric_limits<int>::min)() ||
+		v > (std::numeric_limits<int>::max)())
 		throw CorruptData("column " + ColName(c) + " out of range");
 	return static_cast<int>(v);
 }
