@@ -126,9 +126,9 @@ struct Gen
 			case 4:
 				return std::numeric_limits<float>::denorm_min();
 			case 5:
-				return std::numeric_limits<float>::max();
+				return (std::numeric_limits<float>::max)();
 			case 6:
-				return -std::numeric_limits<float>::max();
+				return -(std::numeric_limits<float>::max)();
 			case 7:
 				return 1.F;
 			default: {
@@ -147,9 +147,9 @@ struct Gen
 			case 0:
 				return 0;
 			case 1:
-				return std::numeric_limits<int>::max();
+				return (std::numeric_limits<int>::max)();
 			case 2:
-				return std::numeric_limits<int>::min();
+				return (std::numeric_limits<int>::min)();
 			case 3:
 				return -1;
 			default:
