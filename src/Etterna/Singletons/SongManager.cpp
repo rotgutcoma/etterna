@@ -434,7 +434,7 @@ SongManager::InitSongsFromDisk(LoadingWindow* ld)
 					(!PREFSMAN->m_bBlindlyTrustCache.Get() &&
 					 pair->first.second != GetHashForDirectory(dir))) {
 					if (PREFSMAN->m_bShrinkSongCache) {
-						SONGINDEX->DeleteSongFromDB(pair->second);
+						SONGINDEX->DeleteSongFromDB(dir, pair->first.second);
 					}
 					delete pair->second;
 					continue;
@@ -1008,10 +1008,18 @@ SongManager::LoadStepManiaSongDir(std::string sDir, LoadingWindow* ld)
 				data->setUpdated(true);
 			}
 			auto loaded = 0;
-			SongPointerVector& index_entry = SONGMAN->m_mapSongGroupIndex[sGroupName];
+			// Other loader threads insert into these maps concurrently.
+			auto alreadyLoaded = [](const std::string& dir) {
+				std::lock_guard<std::mutex> lk(diskLoadSongMutex);
+				return SONGMAN->m_SongsByDir.count(make_lower(dir + "/")) != 0u;
+			};
+			SongPointerVector* index_entry;
+			{
+				std::lock_guard<std::mutex> lk(diskLoadSongMutex);
+				index_entry = &SONGMAN->m_mapSongGroupIndex[sGroupName];
+			}
 			for (auto& sSongDirName : arraySongDirs) {
-				auto hur = make_lower(sSongDirName + "/");
-				if (SONGMAN->m_SongsByDir.count(hur) != 0u) {
+				if (alreadyLoaded(sSongDirName)) {
 					continue;
 				}
 				auto pNewSong = new Song;
@@ -1028,7 +1036,7 @@ SongManager::LoadStepManiaSongDir(std::string sDir, LoadingWindow* ld)
 					SONGMAN->AddSongToList(pNewSong);
 					SONGMAN->AddKeyedPointers(pNewSong);
 				}
-				index_entry.emplace_back(pNewSong);
+				index_entry->emplace_back(pNewSong);
 				loaded++;
 			}
 			if (loaded == 0) {

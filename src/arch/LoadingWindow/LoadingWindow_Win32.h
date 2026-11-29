@@ -32,8 +32,10 @@ class LoadingWindow_Win32 : public LoadingWindow
 	std::string progress;
 	std::string lastText;
 
-	HGDIOBJ bitMapBG;
-	HDC hdcBG;
+	HGDIOBJ bitMapBG{ nullptr };
+	HDC hdcBG{ nullptr };
+
+	void CaptureBackground();
 
 	static INT_PTR CALLBACK WndProc(HWND hWnd,
 									UINT msg,

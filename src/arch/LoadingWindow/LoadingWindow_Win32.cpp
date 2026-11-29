@@ -157,7 +157,6 @@ LoadingWindow_Win32::SetSplash(const RageSurface* pSplash)
 		DeleteObject(g_hBitmap);
 		g_hBitmap = nullptr;
 	}
-
 	g_hBitmap = LoadWin32Surface(pSplash, hwnd);
 	if (g_hBitmap != nullptr) {
 		SendDlgItemMessage(hwnd,
@@ -166,6 +165,29 @@ LoadingWindow_Win32::SetSplash(const RageSurface* pSplash)
 						   (WPARAM)IMAGE_BITMAP,
 						   (LPARAM)(HANDLE)g_hBitmap);
 	}
+	// The splash (and possibly the window size) changed.
+	CaptureBackground();
+}
+
+/* Render the window (the splash image) once into hdcBG. Paints then only have
+ * to copy it and draw the text on top; rendering the window with PrintWindow
+ * on every paint took ~20ms, and the song loader updates the progress text
+ * often enough for that to add up to a large part of startup time. */
+void
+LoadingWindow_Win32::CaptureBackground()
+{
+	RECT rect;
+	GetClientRect(hwnd, &rect);
+	HDC wdc = GetDC(hwnd);
+	if (hdcBG == nullptr)
+		hdcBG = CreateCompatibleDC(wdc);
+	HBITMAP bitmap = CreateCompatibleBitmap(wdc, rect.right, rect.bottom);
+	SelectObject(hdcBG, bitmap);
+	if (bitMapBG != nullptr)
+		DeleteObject(bitMapBG);
+	bitMapBG = bitmap;
+	PrintWindow(hwnd, hdcBG, 0);
+	ReleaseDC(hwnd, wdc);
 }
 
 LoadingWindow_Win32::LoadingWindow_Win32()
@@ -203,12 +225,7 @@ LoadingWindow_Win32::LoadingWindow_Win32()
 	f = CreateFontIndirect(&lf);
 	SendMessage(hwnd, WM_SETFONT, (WPARAM)f, MAKELPARAM(FALSE, 0));
 	SelectObject(wdc, f);
-	RECT rect;
-	GetClientRect(hwnd, &rect);
-	hdcBG = CreateCompatibleDC(wdc);
-	bitMapBG = CreateCompatibleBitmap(wdc, rect.right, rect.bottom);
-	SelectObject(hdcBG, bitMapBG);
-	PrintWindow(hwnd, hdcBG, 0);
+	CaptureBackground();
 	DeleteDC(wdc);
 	SetText("");
 	// Do graphical paint
@@ -223,22 +240,24 @@ LoadingWindow_Win32::~LoadingWindow_Win32()
 		DestroyIcon(m_hIcon);
 	if (f)
 		DeleteObject(f);
+	if (hdcBG != nullptr)
+		DeleteDC(hdcBG);
+	if (bitMapBG != nullptr)
+		DeleteObject(bitMapBG);
 }
 
 void
 LoadingWindow_Win32::InternalPaint()
 {
-	static int asd = 0;
-	asd++;
+	if (hdcBG == nullptr)
+		return;
 	RECT rect;
 	HDC hDC = GetDC(hwnd);
 	GetClientRect(hwnd, &rect);
 	HDC hDCMem = CreateCompatibleDC(hDC);
-	HBITMAP hBitmap =
-	  (HBITMAP)CopyImage(bitMapBG, IMAGE_BITMAP, 0, 0, LR_DEFAULTSIZE);
-	// HBITMAP hBitmap = CreateCompatibleBitmap(hDC, rect.right, rect.bottom);
-	SelectObject(hDCMem, hBitmap);
-	PrintWindow(hwnd, hDCMem, 0);
+	HBITMAP hBitmap = CreateCompatibleBitmap(hDC, rect.right, rect.bottom);
+	auto oldBitmap = SelectObject(hDCMem, hBitmap);
+	BitBlt(hDCMem, 0, 0, rect.right, rect.bottom, hdcBG, 0, 0, SRCCOPY);
 	RECT textRect;
 	GetClientRect(hwnd, &textRect);
 	textRect.left = FONT_X;
@@ -257,6 +276,7 @@ LoadingWindow_Win32::InternalPaint()
 	}
 	BitBlt(hDC, 0, 0, rect.right, rect.bottom, hDCMem, 0, 0, SRCCOPY);
 	SelectObject(hDCMem, oldF);
+	SelectObject(hDCMem, oldBitmap);
 	DeleteObject(hBitmap);
 	DeleteDC(hDCMem);
 	ReleaseDC(hwnd, hDC);

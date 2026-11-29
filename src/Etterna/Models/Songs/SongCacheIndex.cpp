@@ -19,9 +19,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cmath>
+#include <string_view>
 #include <thread>
-#include <algorithm>
-#include <numeric>
 
 /*
  * A quick explanation of song cache hashes: Each song has two hashes; a hash of
@@ -43,7 +44,8 @@
  * the directory hash) in order to find the cache file.
  */
 const std::string CACHE_DB = SpecialFiles::CACHE_DIR + "cache.db";
-const unsigned int CACHE_DB_VERSION = 248;
+// 249: purge caches corrupted by the concurrent CacheSong row id race.
+const unsigned int CACHE_DB_VERSION = 249;
 
 SongCacheIndex* SONGINDEX; // global and accessible from anywhere in our program
 
@@ -262,15 +264,13 @@ SongCacheIndex::InsertStepsTimingData(const TimingData& timing) const
 		}
 		insertTimingData.bind(timingDataIndex++, labels);
 	}
-	try {
-		insertTimingData.exec();
-	} catch (std::exception& e) {
-		Locator::getLogger()->warn("Failed to execute statement to insert TimingData from Cache: {}", e.what());
-	}
-	return sqlite3_last_insert_rowid(db->getHandle());
+	// Let failures propagate: returning last_insert_rowid after a failed
+	// insert would hand back the id of some unrelated row.
+	insertTimingData.exec();
+	return db->getLastInsertRowid();
 }
 
-int64_t
+void
 SongCacheIndex::InsertSteps(Steps* pSteps, int64_t songID) const
 {
 	SQLite::Statement insertSteps(*db,
@@ -279,7 +279,6 @@ SongCacheIndex::InsertSteps(Steps* pSteps, int64_t songID) const
 								  "?, ?, ?, "
 								  "?, ?, ?, "
 								  "?, ?, ?, ?, ?, ?, ?, ?)");
-	std::vector<std::string> lines;
 	auto stepsIndex = 1;
 	insertSteps.bind(stepsIndex++, pSteps->GetChartName());
 	insertSteps.bind(stepsIndex++, pSteps->m_StepsTypeStr);
@@ -343,20 +342,22 @@ SongCacheIndex::InsertSteps(Steps* pSteps, int64_t songID) const
 					 serializednd.data(),
 					 static_cast<int>(serializednd.size() * sizeof(NoteInfo)));
 	insertSteps.bind(stepsIndex++, static_cast<int64_t>(songID));
-	try {
-		insertSteps.exec();
-	} catch (std::exception& e) {
-		Locator::getLogger()->warn("Failed to execute statement to insert Steps from Cache: {}", e.what());
-	}
-	return sqlite3_last_insert_rowid(db->getHandle());
+	insertSteps.exec();
 }
 /*	Save a song to the cache db*/
 bool
-SongCacheIndex::CacheSong(Song& song, const std::string& dir) const
+SongCacheIndex::CacheSong(Song& song) const
 {
+	// The row is keyed on this; deleting by anything else leaves duplicates.
+	const auto& dir = song.GetSongDir();
 	Locator::getLogger()->debug("Caching song {}", dir);
-	DeleteSongFromDBByDir(dir);
+	// Hashing touches the filesystem; do it before taking the lock.
+	const auto dirHash = GetHashForDirectory(dir);
+	std::lock_guard<std::mutex> lock(writeMutex);
 	try {
+		DeleteSongsWhere("DIR=?", [&dir](SQLite::Statement& s) {
+			s.bind(1, dir);
+		});
 		SQLite::Statement insertSong(*db,
 									 "INSERT INTO songs VALUES (NULL, "
 									 "?, ?, ?, ?, ?, "
@@ -538,8 +539,8 @@ SongCacheIndex::CacheSong(Song& song, const std::string& dir) const
 		insertSong.bind(index++, static_cast<int>(song.m_bHasMusic));
 		insertSong.bind(index++, static_cast<int>(song.m_bHasBanner));
 		insertSong.bind(index++, song.m_fMusicLengthSeconds);
-		insertSong.bind(index++, GetHashForDirectory(song.GetSongDir()));
-		insertSong.bind(index++, song.GetSongDir());
+		insertSong.bind(index++, dirHash);
+		insertSong.bind(index++, dir);
 
 		insertSong.bind(index++, song.m_sMusicPath);
 		insertSong.bind(index++, song.m_PreviewPath);
@@ -554,7 +555,7 @@ SongCacheIndex::CacheSong(Song& song, const std::string& dir) const
 		insertSong.bind(index++, song.GetDateAdded().GetString());
 
 		insertSong.exec();
-		auto songID = sqlite3_last_insert_rowid(db->getHandle());
+		const auto songID = db->getLastInsertRowid();
 		auto vpStepsToSave = song.GetStepsToSave();
 		for (auto* steps : vpStepsToSave) {
 			if (steps->m_StepsType >= NUM_StepsType) {
@@ -569,7 +570,12 @@ SongCacheIndex::CacheSong(Song& song, const std::string& dir) const
 						  dir.c_str());
 				continue;
 			}
-			InsertSteps(steps, songID);
+			try {
+				InsertSteps(steps, songID);
+			} catch (std::exception& e) {
+				Locator::getLogger()->warn(
+				  "Failed to cache a chart of {}: {}", dir, e.what());
+			}
 		}
 		return true;
 	} catch (std::exception& e) {
@@ -583,7 +589,11 @@ Must be open already	*/
 void
 SongCacheIndex::DeleteDB()
 {
+	// A transaction must not outlive the connection it belongs to.
+	delete curTransaction;
+	curTransaction = nullptr;
 	delete db;
+	db = nullptr;
 	FILEMAN->Remove(CACHE_DB);
 	try {
 		db = new SQLite::Database(FILEMAN->ResolvePath(CACHE_DB),
@@ -591,21 +601,22 @@ SongCacheIndex::DeleteDB()
 									SQLITE_OPEN_FULLMUTEX);
 	} catch (std::exception& e) {
 		Locator::getLogger()->warn("Error reading cache db: {}", e.what());
-		if (curTransaction != nullptr) {
-			delete curTransaction;
-			curTransaction = nullptr;
-		}
 	}
 }
 void
 SongCacheIndex::ResetDB()
 {
+	const auto inTransaction = curTransaction != nullptr;
 	DeleteDB();
 	CreateDBTables();
+	if (inTransaction)
+		StartTransaction();
 }
 void
 SongCacheIndex::CreateDBTables() const
 {
+	if (db == nullptr)
+		return;
 	try {
 		db->exec("CREATE TABLE IF NOT EXISTS dbinfo (ID INTEGER PRIMARY KEY, "
 				 "VERSION INTEGER)");
@@ -708,10 +719,7 @@ SongCacheIndex::OpenDB()
 
 SongCacheIndex::~SongCacheIndex()
 {
-	if (db != nullptr) {
-		delete db;
-		db = nullptr;
-	}
+	// The transaction refers to db, so it has to go first.
 	if (curTransaction != nullptr) {
 		try {
 			curTransaction->commit();
@@ -722,209 +730,185 @@ SongCacheIndex::~SongCacheIndex()
 		delete curTransaction;
 		curTransaction = nullptr;
 	}
+	delete db;
+	db = nullptr;
 }
 
-void
-SongCacheIndex::LoadHyperCache(LoadingWindow* ld,
-							   std::map<std::string, Song*>& hyperCache)
+namespace {
+/* Each loader thread gets a private read-only connection. Sharing the main
+ * connection (opened with SQLITE_OPEN_FULLMUTEX) serializes every sqlite call,
+ * which made the "parallel" load effectively single threaded. The statements
+ * are prepared once per thread rather than once per song/chart. */
+struct CacheReader
 {
-	const int count = db->execAndGet("SELECT COUNT(*) FROM songs");
-	if ((ld != nullptr) && count > 0) {
-		ld->SetProgress(0);
-		ld->SetIndeterminate(false);
-		ld->SetTotalWork(count);
+	SQLite::Database db;
+	SQLite::Statement songs;
+	SQLite::Statement steps;
+	SQLite::Statement timing;
+
+	explicit CacheReader(const std::string& path)
+	  : db(path, SQLite::OPEN_READONLY | SQLite::OPEN_NOMUTEX)
+	  , songs(db, "SELECT * FROM songs WHERE ID >= ? AND ID <= ? ORDER BY ID")
+	  , steps(db, "SELECT * FROM steps WHERE SONGID=?")
+	  , timing(db, "SELECT * FROM timingdatas WHERE ID=?")
+	{
 	}
-	std::string lastDir;
-	auto progress = 0;
-	const auto onePercent = std::max(count / 100, 1);
-	try {
-		SQLite::Statement query(*db, "SELECT * FROM songs");
+};
 
-		while (query.executeStep()) {
-			auto* s = new Song;
-			auto songID = SongFromStatement(s, query);
-			hyperCache[songID.first] = s;
-			lastDir = songID.first;
-			lastDir = lastDir.substr(0, lastDir.find_last_of('/'));
-			lastDir = lastDir.substr(0, lastDir.find_last_of('/'));
-			// this is a song directory. Load a new song.
-			progress++;
-			if ((ld != nullptr) && progress % onePercent == 0) {
-				ld->SetProgress(progress);
-				ld->SetText("Loading Cache\n" + lastDir);
-			}
-		}
-
-	} catch (std::exception& e) {
-		Locator::getLogger()->warn("Error reading cache. last dir: {} . Error: {}",
-				   lastDir.c_str(),
-				   e.what());
-		ResetDB();
-		return;
-	}
-}
-
-template<template<class, class...> class R1,
-		 template<class, class...>
-		 class R2,
-		 class T,
-		 class... A1,
-		 class... A2>
-R1<T, A2...>
-join(R1<R2<T, A2...>, A1...> const& outer)
-{
-	R1<T, A2...> joined;
-	joined.reserve(std::accumulate(outer.begin(),
-								   outer.end(),
-								   std::size_t{},
-								   [](auto size, auto const& inner) {
-									   return size + inner.size();
-								   }));
-	for (R2<T, A2...> const& inner : outer)
-		joined.insert(joined.end(), inner.begin(), inner.end());
-	return joined;
-}
+std::pair<std::string, unsigned int>
+SongFromStatement(Song* song, SQLite::Statement& query, CacheReader& reader);
+} // namespace
 
 void
 SongCacheIndex::LoadCache(
   LoadingWindow* ld,
-  std::vector<std::pair<std::pair<std::string, unsigned int>, Song*>*>& cache) const
+  std::vector<std::pair<std::pair<std::string, unsigned int>, Song*>*>& cache)
 {
+	using CacheEntry = std::pair<std::pair<std::string, unsigned int>, Song*>;
 	Locator::getLogger()->info("Beginning LoadCache");
-	auto count = 0;
+
+	std::vector<int64_t> ids;
 	try {
-		count = db->execAndGet("SELECT COUNT(*) FROM songs");
-		if (ld != nullptr && count > 0) {
-			ld->SetProgress(0);
-			ld->SetIndeterminate(false);
-			ld->SetText("Loading Cache\n");
-			ld->SetTotalWork(count);
-		}
+		SQLite::Statement query(*db, "SELECT ID FROM songs ORDER BY ID");
+		while (query.executeStep())
+			ids.push_back(query.getColumn(0).getInt64());
 	} catch (std::exception& e) {
-		Locator::getLogger()->warn(
-		  "Failed to count all from songs table in Cache DB: {}", e.what());
+		Locator::getLogger()->warn("Failed to list songs in Cache DB: {}",
+								   e.what());
+		return;
 	}
-	cache.reserve(count);
-	auto fivePercent = std::max(count / 100 * 5, 1);
-	const unsigned int threads = std::thread::hardware_concurrency();
-	const unsigned int limit =
-	  std::ceil(static_cast<float>(count) / static_cast<float>(threads));
+	if (ids.empty()) {
+		Locator::getLogger()->info("Finished LoadCache: cache is empty");
+		return;
+	}
+	if (ld != nullptr) {
+		ld->SetProgress(0);
+		ld->SetIndeterminate(false);
+		ld->SetText("Loading Cache\n");
+		ld->SetTotalWork(static_cast<int>(ids.size()));
+	}
+
+	const auto threads = std::min<size_t>(
+	  std::max(1U, std::thread::hardware_concurrency()), ids.size());
+	const auto progressStep =
+	  std::max(static_cast<int>(ids.size() / 100), 1);
+	const auto path = FILEMAN->ResolvePath(CACHE_DB);
 
 	ThreadData data;
-	std::atomic<bool> abort(false);
-	auto threadCallback =
-	  [&data, fivePercent, &abort](
-		int limit,
-		int offset,
-		std::vector<std::pair<std::pair<std::string, unsigned int>, Song*>*>* cachePart,
-		int index) {
-		  auto counter = 0;
-		  auto lastUpdate = 0;
-		  try {
-			  SQLite::Statement query(*SONGINDEX->db,
-									  "SELECT * FROM songs LIMIT " +
-										std::to_string(limit) + " OFFSET " +
-										std::to_string(offset));
-			  while (query.executeStep()) {
-				  if (abort) {
-					  return;
-				  }
-				  auto* s = new Song;
-				  auto songID = SONGINDEX->SongFromStatement(s, query);
-				  cachePart->emplace_back(
-					new std::pair<std::pair<std::string, unsigned int>, Song*>(songID,
-																	 s));
-				  // this is a song directory. Load a new song.
-				  counter++;
-				  if (counter % fivePercent == 0) {
-					  data._progress += counter - lastUpdate;
-					  lastUpdate = counter;
-					  data.setUpdated(true);
-				  }
-			  }
-		  } catch (std::exception& e) {
-			  Locator::getLogger()->warn(
-				"Error reading cache - ABORTING. Error: {}", e.what());
-			  if (abort)
-				  return;
-			  abort = true;
-			  data.setUpdated(true);
-			  SONGINDEX->ResetDB();
-			  return;
-		  }
-		  Locator::getLogger()->info("LoadCache Thread {} Finished", index);
-		  data._threadsFinished++;
-		  data.setUpdated(true);
-	  };
+	std::atomic<bool> failed(false);
+	std::vector<std::vector<CacheEntry*>> parts(threads);
+	auto load = [&](size_t index, int64_t firstId, int64_t lastId) {
+		auto& part = parts[index];
+		auto sinceUpdate = 0;
+		try {
+			CacheReader reader(path);
+			reader.songs.bind(1, firstId);
+			reader.songs.bind(2, lastId);
+			while (!failed && reader.songs.executeStep()) {
+				auto* song = new Song;
+				auto key = SongFromStatement(song, reader.songs, reader);
+				part.push_back(new CacheEntry(std::move(key), song));
+				if (++sinceUpdate == progressStep) {
+					data._progress += sinceUpdate;
+					sinceUpdate = 0;
+					data.setUpdated(true);
+				}
+			}
+		} catch (std::exception& e) {
+			Locator::getLogger()->warn("Error reading cache: {}", e.what());
+			failed = true;
+		}
+		data._threadsFinished++;
+		data.setUpdated(true);
+	};
+
+	// Split the song ids into contiguous, equally sized ranges.
 	std::vector<std::thread> threadpool;
-	std::vector<
-	  std::vector<std::pair<std::pair<std::string, unsigned int>, Song*>*>>
-	  cacheParts;
-	cacheParts.reserve(threads);
-	for (unsigned int i = 0; i < threads; i++)
-		cacheParts.emplace_back(
-		  std::vector<
-			std::pair<std::pair<std::string, unsigned int>, Song*>*>());
 	threadpool.reserve(threads);
-	for (unsigned int i = 0; i < threads; i++)
-		threadpool.emplace_back(
-		  std::thread(threadCallback, limit, i * limit, &(cacheParts[i]), i));
+	for (size_t i = 0; i < threads; i++) {
+		const auto begin = ids.size() * i / threads;
+		const auto end = ids.size() * (i + 1) / threads;
+		threadpool.emplace_back(load, i, ids[begin], ids[end - 1]);
+	}
 	Locator::getLogger()->info("LoadCache Started {} Threads", threads);
-	while (data._threadsFinished < static_cast<int>(threads)) {
-		data.waitForUpdate();
-		if (abort) {
-			for (auto& thread : threadpool)
-				thread.join();
-			return;
-		}
-		if (ld != nullptr) {
-			ld->SetProgress(data._progress);
-		}
+	// Clear the flag before the completion check so the last worker's
+	// notification can't be lost (see parallelExecution).
+	for (;;) {
 		data.setUpdated(false);
+		if (data._threadsFinished >= static_cast<int>(threads))
+			break;
+		if (ld != nullptr)
+			ld->SetProgress(data._progress);
+		data.waitForUpdate();
 	}
 	for (auto& thread : threadpool)
 		thread.join();
-	cache = join(cacheParts);
+
+	if (failed) {
+		for (auto& part : parts) {
+			for (auto* entry : part) {
+				delete entry->second;
+				delete entry;
+			}
+		}
+		Locator::getLogger()->warn(
+		  "Cache DB could not be read and will be rebuilt");
+		ResetDB();
+		return;
+	}
+
+	cache.reserve(cache.size() + ids.size());
+	for (auto& part : parts)
+		cache.insert(cache.end(), part.begin(), part.end());
 	Locator::getLogger()->info("Finished LoadCache");
 }
+
 void
-SongCacheIndex::DeleteSongFromDBByCondition(const std::string& condition) const
+SongCacheIndex::DeleteSongsWhere(
+  const std::string& songCondition,
+  const std::function<void(SQLite::Statement&)>& bindCondition) const
 {
-	try {
-		db->exec(
-		  ("DELETE FROM timingdatas WHERE ID IN (SELECT TIMINGDATAID FROM "
-		   "steps WHERE SONGID IN(SELECT ID from songs WHERE " +
-		   condition + "))")
-			.c_str());
-		db->exec(
-		  ("DELETE FROM steps WHERE SONGID IN (SELECT ID from songs WHERE " +
-		   condition + ")")
-			.c_str());
-		db->exec(("DELETE FROM songs WHERE " + condition).c_str());
-	} catch (std::exception& e) {
-		Locator::getLogger()->warn("Failed to execute Song Deletion from DB with condition "
-				  "'{}'\nException: {}", condition.c_str(), e.what());
+	const auto songIDs = "SELECT ID FROM songs WHERE " + songCondition;
+	SQLite::Statement timings(*db,
+							  "DELETE FROM timingdatas WHERE ID IN (SELECT "
+							  "TIMINGDATAID FROM steps WHERE SONGID IN (" +
+								songIDs + "))");
+	SQLite::Statement steps(*db,
+							"DELETE FROM steps WHERE SONGID IN (" + songIDs +
+							  ")");
+	SQLite::Statement songs(*db, "DELETE FROM songs WHERE " + songCondition);
+	for (auto* statement : { &timings, &steps, &songs }) {
+		bindCondition(*statement);
+		statement->exec();
 	}
 }
 void
-SongCacheIndex::DeleteSongFromDB(Song* songPtr) const
+SongCacheIndex::DeleteSongFromDB(const std::string& dir,
+								 unsigned int dirHash) const
 {
-	auto cond = "dir = \"" + songPtr->GetSongDir() + "\" AND hash = \"" +
-				std::to_string(GetHashForDirectory(songPtr->GetSongDir())) +
-				"\"";
-	DeleteSongFromDBByCondition(cond);
+	std::lock_guard<std::mutex> lock(writeMutex);
+	try {
+		DeleteSongsWhere("DIR=? AND DIRHASH=?",
+						 [&dir, dirHash](SQLite::Statement& s) {
+							 s.bind(1, dir);
+							 s.bind(2, dirHash);
+						 });
+	} catch (std::exception& e) {
+		Locator::getLogger()->warn(
+		  "Failed to delete {} from cache db: {}", dir, e.what());
+	}
 }
 void
 SongCacheIndex::DeleteSongFromDBByDir(const std::string& dir) const
 {
-	auto cond = "dir=\"" + dir + "\"";
-	DeleteSongFromDBByCondition(cond);
-}
-void
-SongCacheIndex::DeleteSongFromDBByDirHash(unsigned int hash) const
-{
-	auto cond = "hash=\"" + std::to_string(hash) + "\"";
-	DeleteSongFromDBByCondition(cond);
+	std::lock_guard<std::mutex> lock(writeMutex);
+	try {
+		DeleteSongsWhere("DIR=?",
+						 [&dir](SQLite::Statement& s) { s.bind(1, dir); });
+	} catch (std::exception& e) {
+		Locator::getLogger()->warn(
+		  "Failed to delete {} from cache db: {}", dir, e.what());
+	}
 }
 
 unsigned
@@ -996,16 +980,75 @@ SongCacheIndex::FinishTransaction()
 	curTransaction = nullptr;
 }
 
-inline std::pair<std::string, int>
-SongCacheIndex::SongFromStatement(Song* song, SQLite::Statement& query) const
+namespace {
+/* The parsers below run for every chart on every startup, on many threads at
+ * once. They avoid std::stringstream and strto*, which take locale locks that
+ * make the loader threads contend with each other. */
+
+float
+ParseCachedFloat(std::string_view s)
 {
-	// SSC::StepsTagInfo reused_steps_info(&*song, &out, dir, true);
+	while (!s.empty() && s.front() == ' ')
+		s.remove_prefix(1);
+	auto value = 0.F;
+	const auto [end, ec] =
+	  std::from_chars(s.data(), s.data() + s.size(), value);
+	if (ec != std::errc() || !std::isfinite(value))
+		return 0.F;
+	return value;
+}
+
+// Inverse of NotesWriterSSC::MSDToString: one group per rate separated by ':',
+// each holding NUM_Skillset fixed width (5 character) values separated by ','.
+std::vector<std::vector<float>>
+ParseMSD(std::string_view s)
+{
+	std::vector<std::vector<float>> msd;
+	size_t pos = 0;
+	while (pos < s.size()) {
+		auto end = s.find(':', pos);
+		if (end == std::string_view::npos)
+			end = s.size();
+		const auto rate = s.substr(pos, end - pos);
+		std::vector<float> values;
+		values.reserve(NUM_Skillset);
+		for (size_t i = 0; i < rate.size(); i += 6)
+			values.push_back(ParseCachedFloat(rate.substr(i, 5)));
+		values.resize(NUM_Skillset);
+		msd.push_back(std::move(values));
+		pos = end + 1;
+	}
+	return msd;
+}
+
+// Comma separated integers, one per RadarCategory.
+RadarValues
+ParseRadarValues(std::string_view s)
+{
+	RadarValues rv;
+	rv.Zero();
+	auto* p = s.data();
+	const auto* end = s.data() + s.size();
+	for (auto i = 0; i < NUM_RadarCategory && p < end; ++i) {
+		auto value = 0;
+		const auto [next, ec] = std::from_chars(p, end, value);
+		rv[i] = ec == std::errc() ? value : 0;
+		p = std::find(next, end, ',');
+		if (p != end)
+			++p;
+	}
+	return rv;
+}
+
+std::pair<std::string, unsigned int>
+SongFromStatement(Song* song, SQLite::Statement& query, CacheReader& reader)
+{
 	SSCLoader loader;
 	std::string dir;
-	int dirhash = 0;
+	unsigned int dirhash = 0;
 
 	try {
-		int songid = query.getColumn(0);
+		const int64_t songid = query.getColumn(0);
 		auto index = 1;
 		song->m_fVersion =
 		  static_cast<float>(static_cast<double>(query.getColumn(index++)));
@@ -1160,8 +1203,9 @@ SongCacheIndex::SongFromStatement(Song* song, SQLite::Statement& query) const
 
 		Steps* pNewNotes = nullptr;
 
-		SQLite::Statement qSteps(
-		  *db, "SELECT * FROM steps WHERE SONGID=" + std::to_string(songid));
+		auto& qSteps = reader.steps;
+		qSteps.reset();
+		qSteps.bind(1, songid);
 
 		while (qSteps.executeStep()) {
 			auto stepsIndex = 0;
@@ -1184,41 +1228,26 @@ SongCacheIndex::SongFromStatement(Song* song, SQLite::Statement& query) const
 			  static_cast<int>(qSteps.getColumn(stepsIndex++))));
 			pNewNotes->SetMeter(qSteps.getColumn(stepsIndex++));
 
-			std::vector<std::vector<float>> o;
-			std::stringstream msds;
-			msds.str(static_cast<const char*>(qSteps.getColumn(stepsIndex++)));
-			std::string msdsatrate;
-			while (std::getline(msds, msdsatrate, ':')) {
-				auto m = SSC::msdsplit(msdsatrate);
-				o.push_back({ m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7] });
-			}
-			pNewNotes->SetAllMSD(o);
+			pNewNotes->SetAllMSD(ParseMSD(static_cast<const char*>(
+			  qSteps.getColumn(stepsIndex++))));
 
 			pNewNotes->SetChartKey(
 			  static_cast<const char*>(qSteps.getColumn(stepsIndex++)));
 			pNewNotes->SetMusicFile(
 			  static_cast<const char*>(qSteps.getColumn(stepsIndex++)));
-			std::string radarValues =
-			  static_cast<const char*>(qSteps.getColumn(stepsIndex++));
-			std::vector<std::string> values;
-			split(radarValues, ",", values, true);
-			RadarValues rv;
-			rv.Zero();
-			for (int i = 0; i < NUM_RadarCategory; ++i)
-				rv[i] = StringToInt(values[i]);
-			pNewNotes->SetCachedRadarValues(rv);
+			pNewNotes->SetCachedRadarValues(ParseRadarValues(
+			  static_cast<const char*>(qSteps.getColumn(stepsIndex++))));
 			pNewNotes->SetCredit(
 			  static_cast<const char*>(qSteps.getColumn(stepsIndex++)));
 
 			/* If this is called, the chart does not use the same attacks
 			 * as the Song's timing. No other changes are required. */
 			if (!qSteps.isColumnNull(stepsIndex)) {
-				int timingID = qSteps.getColumn(stepsIndex++);
+				const int64_t timingID = qSteps.getColumn(stepsIndex++);
 				auto timingIndex = 1; // Skip the first value, the id
-				SQLite::Statement qTiming(
-				  *db,
-				  "SELECT * FROM timingdatas WHERE ID=" +
-					std::to_string(timingID));
+				auto& qTiming = reader.timing;
+				qTiming.reset();
+				qTiming.bind(1, timingID);
 				if (qTiming.executeStep()) {
 					auto stepsTiming =
 					  TimingData(song->m_SongTiming.m_fBeat0OffsetInSeconds);
@@ -1378,26 +1407,4 @@ SongCacheIndex::SongFromStatement(Song* song, SQLite::Statement& query) const
 	}
 	return { dir, dirhash };
 }
-/*	Load a song from Cache DB
-	Returns true if it was loaded**/
-bool
-SongCacheIndex::LoadSongFromCache(Song* song, const std::string& dir)
-{
-	try {
-		SQLite::Statement query(
-		  *db, "SELECT * FROM songs WHERE DIR=? AND DIRHASH=?");
-		query.bind(1, dir);
-		query.bind(2, GetHashForDirectory(song->GetSongDir()));
-
-		// No cache entry => return false
-		if (!query.executeStep())
-			return false;
-
-		SongFromStatement(song, query);
-	} catch (std::exception& e) {
-		Locator::getLogger()->error("Error reading song {} from cache: {}", dir.c_str(), e.what());
-		ResetDB();
-		return false;
-	}
-	return true;
-}
+} // namespace

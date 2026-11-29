@@ -99,11 +99,17 @@ parallelExecution(std::vector<T> vec,
 	std::vector<std::thread> threadpool;
 	for (auto& workload : workloads)
 		threadpool.emplace_back(std::thread(threadCallback, workload));
-	while (data._threadsFinished < (int)workloads.size()) {
-		data.waitForUpdate();
-		update(data._progress);
+	// Clear the flag before checking for completion: clearing it after waking
+	// can discard a worker's final notification and stall for the full
+	// waitForUpdate timeout.
+	for (;;) {
 		data.setUpdated(false);
+		if (data._threadsFinished >= (int)workloads.size())
+			break;
+		update(data._progress);
+		data.waitForUpdate();
 	}
+	update(data._progress);
 	for (auto& thread : threadpool)
 		thread.join();
 }
@@ -139,9 +145,11 @@ parallelExecution(std::vector<T> vec,
 	std::vector<std::thread> threadpool;
 	for (auto& workload : workloads)
 		threadpool.emplace_back(std::thread(threadCallback, workload));
-	while (data._threadsFinished < (int)workloads.size()) {
-		data.waitForUpdate();
+	for (;;) {
 		data.setUpdated(false);
+		if (data._threadsFinished >= (int)workloads.size())
+			break;
+		data.waitForUpdate();
 	}
 	for (auto& thread : threadpool)
 		thread.join();

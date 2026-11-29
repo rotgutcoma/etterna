@@ -8,6 +8,9 @@
 #include <SQLiteCpp/SQLiteCpp.h>
 #include <SQLiteCpp/VariadicBind.h>
 
+#include <functional>
+#include <mutex>
+
 class SongDBCacheItem
 {
 };
@@ -23,32 +26,37 @@ class SongCacheIndex
 	bool DBEmpty{ true };
 	SQLite::Transaction* curTransaction{ nullptr };
 
+	/* Songs are loaded from disk (and cached) on many threads at once, but
+	 * they all share one connection. Caching a song is a sequence of
+	 * statements whose later steps depend on the row ids produced by earlier
+	 * ones (sqlite3_last_insert_rowid is per connection), so every write
+	 * sequence must hold this lock for its whole duration. */
+	mutable std::mutex writeMutex;
+
+	// Callers must hold writeMutex.
+	void DeleteSongsWhere(
+	  const std::string& songCondition,
+	  const std::function<void(SQLite::Statement&)>& bindCondition) const;
+	int64_t InsertStepsTimingData(const TimingData& timing) const;
+	void InsertSteps(Steps* pSteps, int64_t songID) const;
+
   public:
 	SQLite::Database* db{ nullptr };
 	SongCacheIndex();
 	~SongCacheIndex();
-	inline std::pair<std::string, int> SongFromStatement(
-	  Song* song,
-	  SQLite::Statement& query) const;
-	void LoadHyperCache(LoadingWindow* ld,
-						std::map<std::string, Song*>& hyperCache);
 	void LoadCache(
 	  LoadingWindow* ld,
 	  std::vector<std::pair<std::pair<std::string, unsigned int>, Song*>*>&
-		cache) const;
-	void DeleteSongFromDBByCondition(const std::string& condition) const;
-	void DeleteSongFromDB(Song* songPtr) const;
+		cache);
+	// Remove the cache entry for dir that was stored with the given dir hash.
+	void DeleteSongFromDB(const std::string& dir, unsigned int dirHash) const;
 	void DeleteSongFromDBByDir(const std::string& dir) const;
-	void DeleteSongFromDBByDirHash(unsigned int hash) const;
 	static std::string GetCacheFilePath(const std::string& sGroup,
 										const std::string& sPath);
 	unsigned GetCacheHash(const std::string& path) const;
 	bool delay_save_cache;
 
-	int64_t InsertStepsTimingData(const TimingData& timing) const;
-	int64_t InsertSteps(Steps* pSteps, int64_t songID) const;
-	bool LoadSongFromCache(Song* song, const std::string& dir);
-	bool CacheSong(Song& song, const std::string& dir) const;
+	bool CacheSong(Song& song) const;
 	void StartTransaction();
 	void FinishTransaction();
 };

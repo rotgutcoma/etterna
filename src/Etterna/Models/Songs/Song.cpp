@@ -1243,7 +1243,7 @@ Song::SaveToSSCFile(const std::string& sPath, bool bSavingCache)
 			s->SetFilename(path);
 		}
 	if (bSavingCache) {
-		return SONGINDEX->CacheSong(*this, path);
+		return SONGINDEX->CacheSong(*this);
 	}
 
 	if (!NotesWriterSSC::Write(path, *this, vpStepsToSave, bSavingCache))
@@ -1345,7 +1345,7 @@ Song::SaveToCacheFile()
 	if (SONGMAN->IsGroupNeverCached(m_sGroupName)) {
 		return true;
 	}
-	return SONGINDEX->CacheSong(*this, m_sSongDir);
+	return SONGINDEX->CacheSong(*this);
 }
 
 bool
