@@ -242,6 +242,8 @@ Profile::swap(Profile& other)
 	SWAP_ARRAY(m_iNumStagesPassedByGrade, NUM_Grade);
 	SWAP_GENERAL(m_UserTable);
 	SWAP_STR_MEMBER(m_vScreenshots);
+	// storage state (e.g. "saving blocked") belongs with the data
+	SWAP_GENERAL(DBProf);
 #undef SWAP_STR_MEMBER
 #undef SWAP_GENERAL
 #undef SWAP_ARRAY
@@ -291,7 +293,8 @@ Profile::HandleStatsPrefixChange(std::string dir)
 	const auto total_gameplay_seconds = m_iTotalGameplaySeconds;
 	const auto user_table = m_UserTable;
 	auto need_to_create_file = false;
-	if (IsAFile(dir + PROFILEMAN->GetStatsPrefix() + ETT_XML)) {
+	if (DBProfile::DatabaseExists(dir) ||
+		IsAFile(dir + PROFILEMAN->GetStatsPrefix() + ETT_XML)) {
 		LoadAllFromDir(dir, nullptr);
 	} else {
 		ClearStats();
@@ -324,11 +327,42 @@ Profile::LoadAllFromDir(const std::string& sDir, LoadingWindow* ld)
 	InitAll();
 
 	LoadTypeFromDir(sDir);
-	DBProf.SetLoadingProfile(this);
+	DBProf.Reset();
 	XMLProf.SetLoadingProfile(this);
-	const auto ret = XMLProf.LoadEttFromDir(sDir);
-	if (ret != ProfileLoadResult_Success)
-		return ret;
+	IsEtternaProfile = true;
+
+	/* Profiles are stored in Etterna.db (SQLite). Profiles that only have
+	 * the old Etterna.xml are loaded from it and converted; see DBProfile
+	 * for the details of how this is kept safe. Etterna.xml is never
+	 * modified once a database exists. */
+	const auto hasDb = DBProfile::DatabaseExists(sDir);
+	const auto hasXml = IsAFile(sDir + PROFILEMAN->GetStatsPrefix() + ETT_XML);
+
+	auto loaded = false;
+	auto ret = ProfileLoadResult_FailedTampered;
+	if (hasDb) {
+		ret = DBProf.LoadFromDir(sDir, this);
+		loaded = ret == ProfileLoadResult_Success;
+		if (!loaded && (!DBProf.ShouldTryXml() || !hasXml))
+			return ret;
+	}
+
+	if (!loaded) {
+		if (!hasXml) {
+			// Brand new profile: nothing on disk yet. It will be created as
+			// a database on the first save.
+			return ProfileLoadResult_FailedTampered;
+		}
+		ret = XMLProf.LoadEttFromDir(sDir);
+		if (ret != ProfileLoadResult_Success) {
+			/* Previously the (empty) profile would have been saved over the
+			 * unreadable Etterna.xml. Don't write anything instead. */
+			DBProf.Block("Etterna.xml exists but could not be loaded");
+			return ret;
+		}
+		// On failure this falls back to saving Etterna.xml as before
+		DBProf.MigrateFromXml(sDir, this);
+	}
 
 	// Not critical if this fails
 	LoadEditableDataFromDir(sDir);
@@ -394,6 +428,16 @@ Profile::CalculateStatsFromScores()
 bool
 Profile::SaveAllToDir(const std::string& sDir) const
 {
+	if (!DBProf.CanSave(sDir)) {
+		// The profile on disk could not be read safely (or wasn't
+		// recognized); writing anything, even Editable.ini, could destroy
+		// data.
+		Locator::getLogger()->error("Not saving profile {}: {}",
+									sDir,
+									DBProf.GetStateReason());
+		return false;
+	}
+
 	m_LastPlayedDate = DateTime::GetNowDate();
 
 	SaveTypeToDir(sDir);
@@ -402,7 +446,11 @@ Profile::SaveAllToDir(const std::string& sDir) const
 
 	GAMESTATE->SaveCurrentSettingsToProfile(PLAYER_1);
 
-	const auto bSaved = XMLProf.SaveEttXmlToDir(sDir, this);
+	bool bSaved;
+	if (DBProf.GetState() == DBProfile::State::XmlFallback)
+		bSaved = XMLProf.SaveEttXmlToDir(sDir, this);
+	else
+		bSaved = DBProf.SaveToDir(sDir, this);
 	SaveStatsWebPageToDir(sDir);
 
 	// Empty directories if none exist.

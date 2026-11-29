@@ -17,6 +17,9 @@
 
 #include "GameManager.h"
 #include "Etterna/MinaCalc/MinaCalcHelpers.h"
+#include "Etterna/Models/Misc/ProfileStore.h"
+
+#include <set>
 
 using std::lock_guard;
 using std::mutex;
@@ -1301,6 +1304,37 @@ ScoresAtRate::LoadFromNode(const XNode* node,
 		hs.SetMusicRate(rate);
 		hs.LoadFromEttNode(p);
 
+		FinishLoadingScore(sk, ck, profileID);
+	}
+}
+
+void
+ScoresAtRate::LoadFromRecord(const ProfileStore::ScoreRecord& rec,
+							 const std::string& ck,
+							 const float& rate,
+							 const std::string& profileID)
+{
+	const auto& sk = rec.scoreKey;
+	// Same as the xml loader: a repeated key merges into the same entry
+	auto& hs = scores[sk];
+	hs.FromRecord(rec);
+	hs.SetChartKey(ck);
+	hs.SetScoreKey(sk);
+	hs.SetMusicRate(rate);
+	hs.RecoverPlayedSecondsIfMissing();
+
+	FinishLoadingScore(sk, ck, profileID);
+}
+
+// Everything that happens to a score after its fields are read, shared by
+// the xml and database loaders so they behave identically.
+void
+ScoresAtRate::FinishLoadingScore(const std::string& sk,
+								 const std::string& ck,
+								 const std::string& profileID)
+{
+	{
+		auto& hs = scores[sk];
 		const auto negbpmrecalc =
 		  !hs.GetEtternaValid() && hs.GetGrade() == Grade_Failed &&
 		  SONGMAN->IsChartLoaded(ck) &&
@@ -1434,6 +1468,48 @@ ScoreManager::LoadFromNode(const XNode* node, const std::string& profileID)
 		p->GetAttrValue("Key", tmp);
 		const auto ck = tmp;
 		pscores[profileID][ck].LoadFromNode(p, ck, profileID);
+	}
+}
+
+void
+ScoreManager::LoadFromRecords(
+  const std::vector<ProfileStore::ChartRecord>& charts,
+  const std::vector<ProfileStore::ScoreRecord>& recs,
+  const std::string& profileID)
+{
+	auto& ps = pscores[profileID];
+	for (const auto& c : charts) {
+		auto& sfc = ps[c.chartKey];
+		sfc.ch.key = c.chartKey;
+		sfc.ch.lastpack = c.pack;
+		sfc.ch.lastsong = c.song;
+		sfc.ch.lastdiff = StringToDifficulty(c.difficulty);
+		// check if this chart is loaded and overwrite any last-seen values
+		// with updated ones (same as Chart::LoadFromNode)
+		sfc.ch.FromKey(c.chartKey);
+	}
+
+	std::set<std::string> touched;
+	for (const auto& r : recs) {
+		auto& sfc = ps[r.chartKey];
+		if (sfc.ch.key.empty()) {
+			// should not happen (every chart with scores has a chart row),
+			// but never drop a score over it
+			sfc.ch.key = r.chartKey;
+			sfc.ch.FromKey(r.chartKey);
+		}
+		sfc.ScoresByRate[r.rateKey].LoadFromRecord(
+		  r, r.chartKey, ScoresForChart::KeyToRate(r.rateKey), profileID);
+		touched.insert(r.chartKey);
+	}
+
+	for (const auto& ck : touched) {
+		auto& sfc = ps[ck];
+		for (auto& rate : sfc.ScoresByRate) {
+			sfc.bestGrade = std::min(rate.second.bestGrade, sfc.bestGrade);
+			sfc.bestWifeScore =
+			  std::max(rate.second.bestWifeScore, sfc.bestWifeScore);
+		}
 	}
 }
 

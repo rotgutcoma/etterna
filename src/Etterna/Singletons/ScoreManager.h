@@ -11,6 +11,11 @@
 #include <string>
 #include <unordered_map>
 
+namespace ProfileStore {
+struct ScoreRecord;
+struct ChartRecord;
+} // namespace ProfileStore
+
 // Scores for a specific rate for a specific chart
 struct ScoresAtRate
 {
@@ -36,6 +41,13 @@ struct ScoresAtRate
 					  const std::string& ck,
 					  const float& rate,
 					  const std::string& profileID);
+	void LoadFromRecord(const ProfileStore::ScoreRecord& rec,
+						const std::string& ck,
+						const float& rate,
+						const std::string& profileID);
+	void FinishLoadingScore(const std::string& sk,
+							const std::string& ck,
+							const std::string& profileID);
 
 	auto GetAllScores() -> const std::vector<HighScore*>;
 	std::unordered_map<std::string, HighScore> scores;
@@ -231,6 +243,10 @@ class ScoreManager
 	void LoadFromNode(const XNode* node,
 					  const std::string& profileID =
 						PROFILEMAN->GetProfile(PLAYER_1)->m_sProfileID);
+	// Database counterpart of LoadFromNode (see DBProfile)
+	void LoadFromRecords(const std::vector<ProfileStore::ChartRecord>& charts,
+						 const std::vector<ProfileStore::ScoreRecord>& scores,
+						 const std::string& profileID);
 
 	auto GetScoresForChart(const std::string& ck,
 						   const std::string& profileID =

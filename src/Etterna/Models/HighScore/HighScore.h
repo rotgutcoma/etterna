@@ -11,6 +11,9 @@ struct RadarValues;
 struct lua_State;
 
 struct HighScoreImpl;
+namespace ProfileStore {
+struct ScoreRecord;
+}
 /** @brief The high score that is earned by a player.
  *
  * This is scoring data that is persisted between sessions. */
@@ -166,6 +169,17 @@ struct HighScore
 
 	[[nodiscard]] auto CreateEttNode() const -> XNode*;
 	void LoadFromEttNode(const XNode* pNode);
+
+	/* Conversion to/from the SQLite profile storage (see ProfileStore.h).
+	 * These mirror CreateEttNode/LoadFromEttNode exactly: anything written to
+	 * Etterna.xml is written to the database and nothing else, with the same
+	 * rules about which values are kept. If you add a persisted field, add
+	 * it to both pairs. ChartKey and rate key are filled in by the caller. */
+	void ToRecord(ProfileStore::ScoreRecord& out) const;
+	void FromRecord(const ProfileStore::ScoreRecord& in);
+	/* Same "PlayedSeconds" recovery LoadFromEttNode performs for scores with
+	 * a missing/invalid value (needs the music rate and chart key set). */
+	void RecoverPlayedSecondsIfMissing();
 
 	auto WriteReplayData() -> bool;
 	auto WriteInputData() -> bool;

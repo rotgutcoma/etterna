@@ -15,6 +15,7 @@
 #include "RageUtil/File/RageFileManager.h"
 #include "Etterna/Models/Misc/PlayerStageStats.h"
 #include "Etterna/Singletons/ReplayManager.h"
+#include "Etterna/Models/Misc/ProfileStore.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,9 @@ struct HighScoreImpl
 
 	[[nodiscard]] auto CreateEttNode() const -> XNode*;
 	void LoadFromEttNode(const XNode* pNode);
+	void ToRecord(ProfileStore::ScoreRecord& r) const;
+	void FromRecord(const ProfileStore::ScoreRecord& r);
+	void RecoverPlayedSeconds(float survSeconds, bool haveSurvSeconds);
 	[[nodiscard]] auto GetWifeGrade() const -> Grade;
 	void ResetSkillsets();
 
@@ -271,36 +275,9 @@ HighScoreImpl::LoadFromEttNode(const XNode* pNode)
 	// load a correct number here
 	auto psSuccess = pNode->GetChildValue("PlayedSeconds", played_seconds);
 	if (!psSuccess || played_seconds <= 1.F) {
-		played_seconds = 0.F;
-
-		// Attempt to use the chart length for PlayedSeconds
-		// Only if the grade is a fail
-		auto* steps = SONGMAN->GetStepsByChartkey(ChartKey);
-		float sLength = 0.F;
-		if (steps != nullptr) {
-			// division by zero guard
-			auto r = 1.F;
-			if (fMusicRate > 0.F)
-				r = fMusicRate;
-
-			sLength = steps->GetLengthSeconds(r);
-		}
 		float survSeconds = 0.F;
 		auto ssSuccess = pNode->GetChildValue("SurviveSeconds", survSeconds);
-		if (grade == Grade_Failed && survSeconds > 0.F && ssSuccess) {
-			// fail: didnt finish chart
-			// go ahead and use SurviveSeconds if present
-			played_seconds = survSeconds;
-		} else if (sLength > 0.F) {
-			// chart was loaded
-			played_seconds = sLength;
-		} else {
-			// chart wasnt loaded
-			played_seconds = survSeconds;
-		}
-		// the end result if SurviveSeconds is not present and the chart is not loaded
-		// is simply that played_seconds is 0. there is no recovery.
-		// (setting it to 0 grants potential to fix it later)
+		RecoverPlayedSeconds(survSeconds, ssSuccess);
 	}
 
 
@@ -371,6 +348,149 @@ HighScoreImpl::LoadFromEttNode(const XNode* pNode)
 	pNode->GetChildValue("wv", WifeVersion);
 
 	// Validate input.
+	grade = std::clamp(grade, Grade_Tier01, Grade_Failed);
+}
+
+void
+HighScoreImpl::RecoverPlayedSeconds(float survSeconds, bool haveSurvSeconds)
+{
+	played_seconds = 0.F;
+
+	// Attempt to use the chart length for PlayedSeconds
+	// Only if the grade is a fail
+	auto* steps = SONGMAN->GetStepsByChartkey(ChartKey);
+	float sLength = 0.F;
+	if (steps != nullptr) {
+		// division by zero guard
+		auto r = 1.F;
+		if (fMusicRate > 0.F)
+			r = fMusicRate;
+
+		sLength = steps->GetLengthSeconds(r);
+	}
+	if (grade == Grade_Failed && survSeconds > 0.F && haveSurvSeconds) {
+		// fail: didnt finish chart
+		// go ahead and use SurviveSeconds if present
+		played_seconds = survSeconds;
+	} else if (sLength > 0.F) {
+		// chart was loaded
+		played_seconds = sLength;
+	} else {
+		// chart wasnt loaded
+		played_seconds = survSeconds;
+	}
+	// the end result if SurviveSeconds is not present and the chart is not
+	// loaded is simply that played_seconds is 0. there is no recovery.
+	// (setting it to 0 grants potential to fix it later)
+}
+
+/* The persisted tap note scores, in ProfileStore order. Must match what
+ * CreateEttNode writes (everything except None and the checkpoints). */
+static const TapNoteScore kStoredTNS[ProfileStore::NUM_TAP_NOTE_SCORES] = {
+	TNS_HitMine, TNS_AvoidMine, TNS_Miss, TNS_W5,
+	TNS_W4,		 TNS_W3,		TNS_W2,	  TNS_W1
+};
+static const HoldNoteScore kStoredHNS[ProfileStore::NUM_HOLD_NOTE_SCORES] = {
+	HNS_LetGo, HNS_Held, HNS_Missed
+};
+static_assert(NUM_TapNoteScore == 11,
+			  "TapNoteScore changed: update kStoredTNS and ProfileStore");
+static_assert(NUM_HoldNoteScore == 4,
+			  "HoldNoteScore changed: update kStoredHNS and ProfileStore");
+static_assert(NUM_Skillset == ProfileStore::NUM_SKILLSETS,
+			  "Skillset changed: update ProfileStore");
+
+void
+HighScoreImpl::ToRecord(ProfileStore::ScoreRecord& r) const
+{
+	// Every rule here mirrors CreateEttNode (what gets written) combined with
+	// LoadFromEttNode (what is read back), so that a database round trip
+	// gives exactly what an Etterna.xml round trip used to give.
+	r.scoreKey =
+	  ScoreKey.empty()
+		? "S" + BinaryToHex(CryptManager::GetSHA1ForString(dateTime.GetString()))
+		: ScoreKey;
+	r.ssrCalcVersion = SSRCalcVersion;
+	r.grade = GradeToString(GetWifeGrade());
+	r.wifeScore = fWifeScore;
+	r.wifePoints = fWifePoints > 0.F ? fWifePoints : 0.F;
+	r.ssrNormPercent = fSSRNormPercent;
+	r.judgeScale = fJudgeScale;
+	r.noChordCohesion = bNoChordCohesion;
+	r.etternaValid = bEtternaValid;
+	r.dsFlag = bUsedDS;
+	r.stageSeed = stage_seed;
+	r.playedSeconds = played_seconds;
+	r.maxCombo = static_cast<int64_t>(iMaxCombo);
+	r.modifiers = sModifiers;
+	r.machineGuid = sMachineGuid;
+	r.dateTime = dateTime.GetString();
+	r.topScore = TopScore;
+	r.wifeVersion = WifeVersion;
+	r.uploadedServers = uploaded;
+	for (int i = 0; i < ProfileStore::NUM_TAP_NOTE_SCORES; ++i) {
+		r.tapNoteScores[i] = iTapNoteScores[kStoredTNS[i]];
+		r.tapNoteScoresNormalized[i] = iTapNoteScoresNormalized[kStoredTNS[i]];
+	}
+	for (int i = 0; i < ProfileStore::NUM_HOLD_NOTE_SCORES; ++i)
+		r.holdNoteScores[i] = iHoldNoteScores[kStoredHNS[i]];
+
+	// CreateEttNode only writes SSRs for applicable scores, and
+	// LoadFromEttNode only reads SSRs and validation keys when wife > 0
+	const bool writeSSRs = fWifeScore > 0.F && grade != Grade_Failed &&
+						   fSkillsetSSRs[Skill_Overall] > 0.F;
+	FOREACH_ENUM(Skillset, ss)
+	r.skillsetSSRs[ss] = writeSSRs ? fSkillsetSSRs[ss] : 0.F;
+	if (fWifeScore > 0.F) {
+		r.validationKeyBrittle = ValidationKeys[ValidationKey_Brittle];
+		r.validationKeyWeak = ValidationKeys[ValidationKey_Weak];
+	} else {
+		r.validationKeyBrittle.clear();
+		r.validationKeyWeak.clear();
+	}
+}
+
+void
+HighScoreImpl::FromRecord(const ProfileStore::ScoreRecord& r)
+{
+	ChartKey = r.chartKey;
+	ScoreKey = r.scoreKey;
+	SSRCalcVersion = r.ssrCalcVersion;
+	grade = StringToGrade(r.grade);
+	fWifeScore = r.wifeScore;
+	fWifePoints = r.wifePoints;
+	fSSRNormPercent = r.ssrNormPercent;
+	fJudgeScale = r.judgeScale;
+	bNoChordCohesion = r.noChordCohesion;
+	bEtternaValid = r.etternaValid;
+	bUsedDS = r.dsFlag;
+	stage_seed = r.stageSeed;
+	played_seconds = r.playedSeconds;
+	iMaxCombo = static_cast<unsigned int>(r.maxCombo);
+	sModifiers = r.modifiers;
+	sMachineGuid = r.machineGuid;
+	dateTime.FromString(r.dateTime);
+	TopScore = r.topScore;
+	WifeVersion = r.wifeVersion;
+	uploaded = r.uploadedServers;
+	for (int i = 0; i < ProfileStore::NUM_TAP_NOTE_SCORES; ++i) {
+		iTapNoteScores[kStoredTNS[i]] = r.tapNoteScores[i];
+		iTapNoteScoresNormalized[kStoredTNS[i]] = r.tapNoteScoresNormalized[i];
+	}
+	for (int i = 0; i < ProfileStore::NUM_HOLD_NOTE_SCORES; ++i)
+		iHoldNoteScores[kStoredHNS[i]] = r.holdNoteScores[i];
+	FOREACH_ENUM(Skillset, ss)
+	fSkillsetSSRs[ss] = r.skillsetSSRs[ss];
+	ValidationKeys[ValidationKey_Brittle] = r.validationKeyBrittle;
+	ValidationKeys[ValidationKey_Weak] = r.validationKeyWeak;
+
+	if (ScoreKey.empty()) {
+		ScoreKey =
+		  "S" +
+		  BinaryToHex(CryptManager::GetSHA1ForString(dateTime.GetString()));
+	}
+
+	// Validate input (same as LoadFromEttNode)
 	grade = std::clamp(grade, Grade_Tier01, Grade_Failed);
 }
 
@@ -1163,6 +1283,25 @@ void
 HighScore::LoadFromEttNode(const XNode* pNode)
 {
 	m_Impl->LoadFromEttNode(pNode);
+}
+
+void
+HighScore::ToRecord(ProfileStore::ScoreRecord& out) const
+{
+	m_Impl->ToRecord(out);
+}
+
+void
+HighScore::FromRecord(const ProfileStore::ScoreRecord& in)
+{
+	m_Impl->FromRecord(in);
+}
+
+void
+HighScore::RecoverPlayedSecondsIfMissing()
+{
+	if (m_Impl->played_seconds <= 1.F)
+		m_Impl->RecoverPlayedSeconds(0.F, false);
 }
 
 auto
