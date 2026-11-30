@@ -927,7 +927,13 @@ RageFileManager::ResolveSongFolder(const std::string& path, bool additionalSongs
 	std::string tmpPath = path;
 	NormalizePath(tmpPath);
 
-	std::string resolvedPath = tmpPath;
+	/* Several directories can be mounted on the same mount point (every entry
+	 * of AdditionalSongFolders goes on /AdditionalSongs), so matching the
+	 * mount point isn't enough: use the mount that actually contains the path.
+	 * If none does (e.g. the path is about to be created), fall back to the
+	 * first matching mount. */
+	std::string resolvedPath;
+	std::string firstMatch;
 
 	std::vector<LoadedDriver*> apDriverList;
 	ReferenceAllDrivers(apDriverList);
@@ -949,12 +955,24 @@ RageFileManager::ResolveSongFolder(const std::string& path, bool additionalSongs
 		if (tmpPath.substr(0, iMountPointLen) != pDriver->m_sMountPoint)
 			continue;
 
-		resolvedPath =
+		const auto candidate =
 		  pDriver->m_sRoot + "/" + std::string(tmpPath.substr(iMountPointLen));
-		break;
+		if (firstMatch.empty())
+			firstMatch = candidate;
+		// The file DB doesn't find directories given with a trailing slash.
+		auto lookup = driverPath;
+		if (lookup.size() > 1 && lookup.back() == '/')
+			lookup.pop_back();
+		if (pDriver->m_pDriver->GetFileType(lookup) != TYPE_NONE) {
+			resolvedPath = candidate;
+			break;
+		}
 	}
 
 	UnreferenceAllDrivers(apDriverList);
+
+	if (resolvedPath.empty())
+		resolvedPath = firstMatch.empty() ? tmpPath : firstMatch;
 
 	NormalizePath(resolvedPath);
 
